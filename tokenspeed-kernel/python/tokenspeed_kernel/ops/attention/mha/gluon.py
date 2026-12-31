@@ -53,6 +53,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
         launch_gluon_mha_prefill_gfx950 as _prefill_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
+        warmup_gluon_mha_prefill_gfx950 as _prefill_warmup_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.decode import (
         launch_gluon_mha_decode_gfx1250 as _decode_gfx1250_impl,
     )
@@ -224,6 +227,10 @@ if current_platform().is_amd:
         },
     )
     def gluon_mha_prefill_gfx950(*args, **kwargs):
+        if is_warming_up():
+            # The query tile follows the batch; compile every choice at startup
+            # rather than on a later request's forward.
+            _prefill_warmup_impl(*args, **kwargs)
         return _prefill_impl(*args, **kwargs)
 
     @register_kernel(

@@ -3439,7 +3439,10 @@ to `mha_decode_with_kvcache`, which then selects
 ### gfx950 MHA prefill
 
 `gluon_mha_prefill_gfx950` computes causal MHA over packed sequences without a
-KV cache, and `gluon_mha_prefill_sliding_gfx950` the sliding-window variant.
+KV cache. BF16 and FP16 calls run `gluon_mha_prefill_m16_gfx950`, on 16x16
+MFMAs, with or without a sliding window. FP8, skip-softmax and LSE output run
+the 32x32 kernels: `gluon_mha_prefill_gfx950`, and
+`gluon_mha_prefill_sliding_gfx950` for a window.
 
 #### Contract
 
@@ -3449,13 +3452,21 @@ KV cache, and `gluon_mha_prefill_sliding_gfx950` the sliding-window variant.
   model whose rows arrive as views on some batches and as copies on others
   then still uses one binary, at the cost of a copy of the views.
 - The request count and `max_seqlen` are unspecialized runtime arguments:
-  one binary serves every batch.
+  one binary serves every batch. The 16x16 kernel has one binary per query
+  tile (64, 128 or 256 rows), and the tile follows the batch;
+  `warmup_gluon_mha_prefill_gfx950` compiles all three without running, for
+  startup.
+- A request's result does not depend on the batch around it, nor on the query
+  tile the batch takes.
 - FP8 Q/K/V are read at unit scale, with the probabilities scaled as in
   decode, and produce a BF16 output.
+- LSE output takes the 32x32 kernels because they sum FP32 probabilities. The
+  16x16 kernel sums them as rounded to the input type, which cancels in the
+  output but leaves an LSE off by up to 7e-3 for BF16.
 
 #### Algorithm
 
-Both kernels launch a persistent grid of 512 workgroups, each owning one
+The 32x32 kernels launch a persistent grid of 512 workgroups, each owning one
 128-row query block of one head at a time. The causal kernel gives every
 workgroup a fixed batch slot, head and query slot: up to 512 / heads
 requests share a round, and the workgroups left per request become query
@@ -3465,6 +3476,47 @@ last round, slots past the last request are skipped. With skip-softmax, a
 shared ticket counter hands out blocks instead. The sliding-window kernel
 walks (request, head, query block) items in order, 512 apart. FP8 runs both
 products on `V_MFMA_F32_32X32X64_F8F6F4`, as in extend.
+
+`gluon_mha_prefill_m16_gfx950` keeps these schedules and runs both products on
+`V_MFMA_F32_16X16X32_BF16` or `_F16`, which do the work of a 32x32x16 MFMA in
+the same cycles but in twice as many instructions of half the length, so the
+softmax fits into their shadows. The loop is adapted from the 16x16 flash
+attention kernel of ROCm/gfx950-gluon-tutorials. It is warp-pipelined: each
+iteration finishes one 64-key tile in four clusters (QK MFMAs with the
+previous tile's exp2; read V and copy K; PV MFMAs with the start of the next
+tile's softmax; read K and copy V). The two waves on a SIMD run one cluster
+apart, so one wave's MFMAs overlap the other's LDS reads and copies. K and V
+pass through two LDS slots each. Copies past the request are masked and read
+no memory, so only the last tile is finished after the loop, and only tiles
+crossing the causal diagonal or a window edge apply a score mask.
+
+A 16x16 MFMA spreads a row over four lanes, which makes row reductions
+expensive, so the kernel avoids both:
+
+- The row sum is one more MFMA column block, P @ ones.
+- BF16 has the exponent range of FP32, so P = exp2(score) needs no row
+  maximum. When a query block is finished, each row is checked: its sum must
+  be at least 2^-60 and its sum and outputs finite. If a row fails, the block
+  runs again with a row maximum that moves only when a tile raises it by more
+  than 8 (base 2), and only the failed rows take the second result. FP16
+  always runs with this maximum.
+
+The scale to base-2 scores is multiplied into Q once, in the input type,
+instead of into every score. This rounds Q once more: against FP32 attention
+the relative error of the BF16 output rises from about 1.8e-3 to at most
+2.5e-3 on random and Qwen inputs.
+
+The query tile follows the batch. The 64-row tile serves batches with too few
+128-row blocks for the grid (512, or 256 with a window). The 256-row tile, on
+eight waves and 256 workgroups, reads each key once for twice the rows and
+serves batches whose longest request sees at least 4096 keys. The rest take the
+128-row tile.
+
+On MI355X, BF16 requests of 2048 to 32768 tokens run 1.3 to 1.5 times as fast
+as on the 32x32 kernel at head dim 64, and 1.9 to 2.4 times at head dim 128.
+Many short requests gain less: a batch of 16 requests of 512 tokens runs 1.1
+and 1.45 times as fast, and 128 requests of 128 tokens with 64 heads of dim 64
+run 9% slower.
 
 ### gfx950 MHA cached extension
 

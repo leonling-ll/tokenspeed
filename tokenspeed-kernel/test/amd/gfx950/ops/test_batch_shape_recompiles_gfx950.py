@@ -243,13 +243,13 @@ def test_mha_prefill_token_stride_and_request_count(window):
     # One projection row holds Q, K, V and the output gate, so views into it
     # step over the whole row while copies step over their own heads only.
     packed = torch.randn(
-        1600, 2 * q_width + 2 * kv_width, device=DEVICE, dtype=torch.bfloat16
+        5000, 2 * q_width + 2 * kv_width, device=DEVICE, dtype=torch.bfloat16
     )
     q_rows, k_rows, v_rows, _ = packed.split(
         (q_width, kv_width, kv_width, q_width), dim=-1
     )
 
-    def run(seqlens, views):
+    def arguments(seqlens, views):
         tokens = sum(seqlens)
         q = q_rows[:tokens].view(tokens, heads, dim)
         k = k_rows[:tokens].view(tokens, kv_heads, dim)
@@ -259,14 +259,18 @@ def test_mha_prefill_token_stride_and_request_count(window):
         cu = [0]
         for length in seqlens:
             cu.append(cu[-1] + length)
+        return q, k, v, torch.tensor(cu, dtype=torch.int32, device=DEVICE), cu
+
+    def warm():
+        prefill.warmup_gluon_mha_prefill_gfx950(
+            *arguments([300], views=False), 300, window_left=window
+        )
+
+    def run(case):
+        seqlens, views = case
+        q, k, v, cu_gpu, cu = arguments(seqlens, views)
         out = prefill.launch_gluon_mha_prefill_gfx950(
-            q,
-            k,
-            v,
-            torch.tensor(cu, dtype=torch.int32, device=DEVICE),
-            cu,
-            max(seqlens),
-            window_left=window,
+            q, k, v, cu_gpu, cu, max(seqlens), window_left=window
         )
         for start, end in zip(cu, cu[1:]):
             expected, _ = torch_dense_attention(
@@ -282,19 +286,20 @@ def test_mha_prefill_token_stride_and_request_count(window):
                 out[start:end].float(), expected, rtol=2e-2, atol=2e-2
             )
 
-    run([300], views=False)
-    with assert_no_triton_compile(
-        prefill.gluon_mha_prefill_gfx950, prefill.gluon_mha_prefill_sliding_gfx950
-    ):
-        # The packed views of a short prompt next to the copies of a long one
-        # are what a server sees from one model; then request counts of 6,
-        # 16 and 40 (past the 32 requests a full grid holds per round) and
-        # longest requests on and off multiples of 16.
-        run([300], views=True)
-        run([17, 250, 64, 5, 100, 33], views=True)
-        run([32] * 16, views=False)
-        run([40, 1] * 20, views=True)
-        run([1], views=False)
+    # The packed views of a short prompt next to the copies of a long one are
+    # what a server sees from one model; then request counts of 6, 16 and 40
+    # (past the 32 requests a full grid holds per round) and longest requests
+    # on and off multiples of 16. The batches take query tiles of 64 and 128
+    # rows, and the last one, without a window, of 256.
+    sweep = (
+        ([300], True),
+        ([17, 250, 64, 5, 100, 33], True),
+        ([32] * 16, False),
+        ([40, 1] * 20, True),
+        ([1], False),
+        ([4100, 900], False),
+    )
+    assert_warmup_covers((prefill.gluon_mha_prefill_m16_gfx950,), warm, run, sweep)
 
 
 def _extend_warmup_cases():

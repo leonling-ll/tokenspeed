@@ -26,16 +26,22 @@ import math
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
     _INV_LN2_VALUE,
     _LN2,
     InputStrides,
+    _join_columns,
     _mfma_unscaled_fp8,
+    _split_columns,
+    _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
 )
@@ -999,6 +1005,530 @@ def process_long_window_attention_tile(
 
 
 # ===-----------------------------------------------------------------------===#
+# 16x16 MFMA Kernel
+# ===-----------------------------------------------------------------------===#
+#
+# The BF16 and FP16 kernel, adapted from the 16x16 flash attention kernel in
+# ROCm/gfx950-gluon-tutorials. Its loop is warp-pipelined: iteration j finishes
+# key tile j in four clusters.
+#
+#   qk       Q @ K of tile j + 1; the rest of tile j's softmax
+#   load_v   read V(j) from LDS; copy K(j + 3) into LDS
+#   pv       P @ V and the row sum of tile j; first softmax work of tile j + 1
+#   load_k   read K(j + 2) from LDS; copy V(j + 2) into LDS; rescale
+#
+# The two waves on a SIMD run one cluster apart, so one wave's MFMAs overlap
+# the other's LDS reads and copies, and the softmax runs in the shadow of the
+# same wave's MFMAs. Copies past the request are masked and read no memory, so
+# only the last tile is finished after the loop.
+#
+# A 16x16 MFMA spreads a row over four lanes, twice as many as a 32x32 one, so
+# row reductions cost more. The kernel avoids both of them:
+#
+#   Row sum: l = P @ ones, one more MFMA column block; l is [BLOCK_M, 16] with
+#   16 equal columns.
+#   Row maximum: BF16 has the exponent range of FP32, so P = exp2(score) needs
+#   none. _zero_origin_ok checks the finished block; if a row left the range,
+#   the block runs again with a lazy row maximum. FP16 always uses the maximum.
+
+
+@gluon.aggregate
+class AttentionM16Config:
+    # Carries the fields AttentionProgram and ProgramScheduler read, with the
+    # layouts of the 16x16 MFMAs.
+    N_HEADS: gl.constexpr
+    N_KV_HEADS: gl.constexpr
+    HEAD_DIM: gl.constexpr
+    SM_SCALE: gl.constexpr
+    BLOCK_M: gl.constexpr
+    BLOCK_N: gl.constexpr
+    NUM_WARPS: gl.constexpr
+    HAS_SINK: gl.constexpr
+    WINDOW_LEFT: gl.constexpr
+    NUM_XCDS: gl.constexpr
+    NUM_BLOCKS: gl.constexpr
+    IS_FP8: gl.constexpr
+    DYNAMIC_SCHED: gl.constexpr
+    q_strides: InputStrides
+    k_strides: InputStrides
+    v_strides: InputStrides
+    qk_layout: gl.constexpr
+    pv_layout: gl.constexpr
+    q_layout: gl.constexpr
+    k_layout: gl.constexpr
+    p_layout: gl.constexpr
+    v_layout: gl.constexpr
+    k_load_layout: gl.constexpr
+    v_load_layout: gl.constexpr
+    store_layout: gl.constexpr
+    k_smem_layout: gl.constexpr
+    v_smem_layout: gl.constexpr
+
+    @gluon.constexpr_function
+    def __init__(
+        self,
+        N_HEADS,
+        N_KV_HEADS,
+        HEAD_DIM,
+        SM_SCALE,
+        BLOCK_M,
+        BLOCK_N,
+        NUM_WARPS,
+        NUM_BLOCKS,
+        HAS_SINK,
+        WINDOW_LEFT,
+        DTYPE,
+        q_strides,
+        k_strides,
+        v_strides,
+    ):
+        assert HEAD_DIM in (64, 128)
+        mfma = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=[16, 16, 32],
+            transposed=True,
+            warps_per_cta=[NUM_WARPS, 1],
+            tiles_per_warp=[BLOCK_M // (NUM_WARPS * 16), 1],
+        )
+        q_layout = gl.DotOperandLayout(0, mfma, k_width=8)
+        k_layout = gl.DotOperandLayout(1, mfma, k_width=8)
+        v_layout = gl.DotOperandLayout(1, mfma, k_width=4)
+        k_smem_layout = kv_shared_layout(
+            k_layout, BLOCK_N, HEAD_DIM, DTYPE, is_key=True
+        )
+        v_smem_layout = kv_shared_layout(
+            v_layout, BLOCK_N, HEAD_DIM, DTYPE, is_key=False
+        )
+        self.N_HEADS = gl.constexpr(N_HEADS)
+        self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)
+        self.HEAD_DIM = gl.constexpr(HEAD_DIM)
+        self.SM_SCALE = gl.constexpr(SM_SCALE)
+        self.BLOCK_M = gl.constexpr(BLOCK_M)
+        self.BLOCK_N = gl.constexpr(BLOCK_N)
+        self.NUM_WARPS = gl.constexpr(NUM_WARPS)
+        self.HAS_SINK = gl.constexpr(HAS_SINK)
+        self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
+        self.NUM_XCDS = gl.constexpr(8)
+        self.NUM_BLOCKS = gl.constexpr(NUM_BLOCKS)
+        self.IS_FP8 = gl.constexpr(False)
+        self.DYNAMIC_SCHED = gl.constexpr(0)
+        self.q_strides = q_strides
+        self.k_strides = k_strides
+        self.v_strides = v_strides
+        self.qk_layout = gl.constexpr(mfma)
+        self.pv_layout = gl.constexpr(mfma)
+        self.q_layout = gl.constexpr(q_layout)
+        self.k_layout = gl.constexpr(k_layout)
+        self.p_layout = gl.constexpr(gl.DotOperandLayout(0, mfma, k_width=4))
+        self.v_layout = gl.constexpr(v_layout)
+        self.k_load_layout = gl.constexpr(
+            async_copy_layout(k_smem_layout, 8, NUM_WARPS)
+        )
+        self.v_load_layout = gl.constexpr(
+            async_copy_layout(v_smem_layout, 8, NUM_WARPS)
+        )
+        # q_layout gives a lane eight consecutive elements of a row where the
+        # MFMA result has four, which halves the stores. At head dim 128 the
+        # exchange needs registers the kernel does not have left.
+        self.store_layout = gl.constexpr(q_layout if HEAD_DIM == 64 else mfma)
+        self.k_smem_layout = gl.constexpr(k_smem_layout)
+        self.v_smem_layout = gl.constexpr(v_smem_layout)
+
+
+# K and V tiles alternate between two LDS slots.
+_KV_SLOTS = gl.constexpr(2)
+# The lazy row maximum moves only when a tile raises it by more than this
+# (base 2), so P = exp2(score - maximum) stays below 2**8.
+_RESCALE_THRESHOLD = gl.constexpr(8.0)
+
+
+@gluon.aggregate
+class TileCopies:
+    # Per-lane offsets and rows of the block's first key tile. A later tile
+    # moves only the scalar base pointer and row bound.
+    k_smem: gl.shared_memory_descriptor
+    v_smem: gl.shared_memory_descriptor
+    k_ptr: gl.tensor
+    v_ptr: gl.tensor
+    k_offsets: gl.tensor
+    k_rows: gl.tensor
+    v_offsets: gl.tensor
+    v_rows: gl.tensor
+    num_keys: gl.tensor
+
+    @gluon.constexpr_function
+    def __init__(
+        self,
+        k_smem,
+        v_smem,
+        k_ptr,
+        v_ptr,
+        k_offsets,
+        k_rows,
+        v_offsets,
+        v_rows,
+        num_keys,
+    ):
+        self.k_smem = k_smem
+        self.v_smem = v_smem
+        self.k_ptr = k_ptr
+        self.v_ptr = v_ptr
+        self.k_offsets = k_offsets
+        self.k_rows = k_rows
+        self.v_offsets = v_offsets
+        self.v_rows = v_rows
+        self.num_keys = num_keys
+
+    @gluon.jit
+    def create(program, k_smem, v_smem, kv_start):
+        cfg = program.cfg
+        k_rows = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.k_load_layout))
+        k_dims = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.k_load_layout))
+        v_rows = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.v_load_layout))
+        v_dims = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.v_load_layout))
+        first = program.seq_base + kv_start
+        return TileCopies(
+            k_smem,
+            v_smem,
+            program.k_ptr
+            + (
+                first * cfg.k_strides.stride_t
+                + program.kv_head * cfg.k_strides.stride_h
+            ),
+            program.v_ptr
+            + (
+                first * cfg.v_strides.stride_t
+                + program.kv_head * cfg.v_strides.stride_h
+            ),
+            cfg.k_strides.offsets(k_rows[:, None], 0, k_dims[None, :]),
+            k_rows,
+            cfg.v_strides.offsets(v_rows[:, None], 0, v_dims[None, :]),
+            v_rows,
+            program.seq_len - kv_start,
+        )
+
+    @gluon.jit
+    def start(self, cfg):
+        # The copies _attend_keys expects in flight.
+        self.issue_k(cfg, 0, 0)
+        self.issue_v(cfg, 0, 0)
+        self.issue_k(cfg, 1, 1)
+
+    # Rows past the request read nothing and zero-fill their LDS rows.
+    @gluon.jit
+    def issue_k(self, cfg, tile, slot):
+        shift = tile * cfg.BLOCK_N
+        async_copy.buffer_load_to_shared(
+            self.k_smem.index(slot),
+            self.k_ptr + shift * cfg.k_strides.stride_t,
+            self.k_offsets,
+            mask=self.k_rows[:, None] < self.num_keys - shift,
+        )
+        async_copy.commit_group()
+
+    @gluon.jit
+    def issue_v(self, cfg, tile, slot):
+        shift = tile * cfg.BLOCK_N
+        async_copy.buffer_load_to_shared(
+            self.v_smem.index(slot),
+            self.v_ptr + shift * cfg.v_strides.stride_t,
+            self.v_offsets,
+            mask=self.v_rows[:, None] < self.num_keys - shift,
+        )
+        async_copy.commit_group()
+
+    @gluon.jit
+    def read_k(self, cfg, slot):
+        return self.k_smem.index(slot).permute([1, 0]).load(cfg.k_layout)
+
+    @gluon.jit
+    def read_v(self, cfg, slot):
+        return self.v_smem.index(slot).load(cfg.v_layout)
+
+
+@gluon.jit
+def _mask_columns(cfg, scores, last_col):
+    # Sets the scores of the keys a row must not see to -inf. last_col is each
+    # row's last visible column, relative to the tile. The index of one quarter
+    # of the columns serves all four, which keeps few registers live.
+    width: gl.constexpr = cfg.BLOCK_N // 4
+    cols = gl.arange(0, width, layout=gl.SliceLayout(0, cfg.qk_layout))
+    quarters = ()
+    halves = _split_columns(scores)
+    for half in gl.static_range(2):
+        parts = _split_columns(halves[half])
+        for part in gl.static_range(2):
+            last = last_col - (2 * half + part) * width
+            seen = cols[None, :] <= last[:, None]
+            if cfg.WINDOW_LEFT >= 0:
+                seen &= cols[None, :] >= (last - cfg.WINDOW_LEFT)[:, None]
+            quarters += (gl.where(seen, parts[part], -float("inf")),)
+    return _join_columns(
+        _join_columns(quarters[0], quarters[1]), _join_columns(quarters[2], quarters[3])
+    )
+
+
+@gluon.jit
+def _softmax_first(cfg, scores, m_run, ZERO_ORIGIN: gl.constexpr):
+    # The work on a tile's scores in the P @ V cluster: half of exp2, or the
+    # lazy row maximum. _softmax_second does the rest in the next cluster.
+    if ZERO_ORIGIN:
+        lo, hi = _split_columns(scores)
+        return m_run, gl.exp2(lo), hi
+    row_max = max(scores, 1)
+    m_new = gl.where(row_max - m_run > _RESCALE_THRESHOLD, row_max, m_run)
+    lo, hi = _split_columns(scores)
+    return m_new, lo, hi
+
+
+@gluon.jit
+def _exp2_shifted(scores, m_run):
+    # exp2(scores - m_run). A lane of a 16x16 MFMA holds two rows. The packed
+    # subtract must read the row maximum as its first operand: as the second
+    # it can take op_sel:[0,1], which gfx950 does not support.
+    return gl.exp2(-(m_run[:, None] - scores))
+
+
+@gluon.jit
+def _softmax_second(cfg, lo, hi, m_run, dtype: gl.constexpr, ZERO_ORIGIN: gl.constexpr):
+    if ZERO_ORIGIN:
+        p = _join_columns(lo, gl.exp2(hi))
+    else:
+        p = _exp2_shifted(_join_columns(lo, hi), m_run)
+    return gl.convert_layout(p.to(dtype), cfg.p_layout)
+
+
+@gluon.jit
+def _rescale_values(*args):
+    # map_elementwise passes a lane's values, then alpha and the wave's vote,
+    # each once per value. A lane holds two rows, each with its own vote. One
+    # scalar branch skips the multiplies of a wave whose rows all kept their
+    # maximum.
+    n: gl.constexpr = len(args) // 3
+    values = args[:n]
+    unchanged = args[2 * n]
+    for i in gl.static_range(1, n):
+        unchanged &= args[2 * n + i]
+    if unchanged == 0:
+        scaled = ()
+        for i in gl.static_range(n):
+            scaled += (values[i] * args[n + i],)
+        values = scaled
+    return values
+
+
+@gluon.jit
+def _rescale(cfg, acc, l_i, m_old, m_new):
+    unchanged = _wave_maxima_unchanged(m_old, m_new)
+    alpha = gl.exp2(m_old - m_new)
+    lanes: gl.constexpr = cfg.NUM_WARPS * 64
+    (acc,) = gl.map_elementwise(
+        _rescale_values,
+        acc,
+        alpha[:, None],
+        unchanged[:, None],
+        pack=acc.numel // lanes,
+    )
+    (l_i,) = gl.map_elementwise(
+        _rescale_values,
+        l_i,
+        alpha[:, None],
+        unchanged[:, None],
+        pack=l_i.numel // lanes,
+    )
+    return acc, l_i
+
+
+@gluon.jit
+def _pipelined_tile(
+    cfg,
+    copies,
+    q,
+    ones,
+    last_col,
+    state,
+    j,
+    slot,
+    MASKED: gl.constexpr,
+    ZERO_ORIGIN: gl.constexpr,
+):
+    # Finish tile j, whose V is in LDS slot `slot` (j % 2). On entry k holds
+    # K(j + 1), lo and hi the started softmax of tile j, and the copies up to
+    # K(j + 2) and V(j + 1) are issued. MASKED selects the score mask of tile
+    # j + 1.
+    k, lo, hi, m_run, l_i, acc = state
+    with gl.amd.warp_pipeline_stage("qk", schedule_hint="mfma-valu"):
+        zero = gl.zeros(
+            [cfg.BLOCK_M, cfg.BLOCK_N], dtype=gl.float32, layout=cfg.qk_layout
+        )
+        scores = cdna4.mfma(q, k, zero)
+        p = _softmax_second(cfg, lo, hi, m_run, q.dtype, ZERO_ORIGIN)
+    async_copy.wait_group(1)
+    with gl.amd.warp_pipeline_stage("load_v"):
+        v = copies.read_v(cfg, slot)
+        copies.issue_k(cfg, j + 3, 1 - slot)
+    with gl.amd.warp_pipeline_stage("pv", schedule_hint="mfma-valu"):
+        acc = cdna4.mfma(p, v, acc)
+        l_i = cdna4.mfma(p, ones, l_i)
+        if MASKED:
+            scores = _mask_columns(cfg, scores, last_col - (j + 1) * cfg.BLOCK_N)
+        m_old = m_run
+        m_run, lo, hi = _softmax_first(cfg, scores, m_run, ZERO_ORIGIN)
+    async_copy.wait_group(1)
+    with gl.amd.warp_pipeline_stage("load_k"):
+        k = copies.read_k(cfg, slot)
+        copies.issue_v(cfg, j + 2, slot)
+        if not ZERO_ORIGIN:
+            acc, l_i = _rescale(cfg, acc, l_i, m_old, m_run)
+    return k, lo, hi, m_run, l_i, acc
+
+
+@gluon.jit
+def _attend_keys(
+    program,
+    copies,
+    q,
+    last_col,
+    head,
+    tail,
+    count,
+    sink_log2,
+    ZERO_ORIGIN: gl.constexpr,
+):
+    """Attend a query block to its key tiles [0, count). The tiles before head
+    and from tail on hold keys that some row must not see. Returns the row sum
+    and the unnormalized output."""
+    cfg = program.cfg
+    row_layout: gl.constexpr = gl.SliceLayout(1, cfg.qk_layout)
+    # The sink is one more key, with V = 0. Without one the maximum starts at a
+    # finite value, so a row that sees no key of a tile gets P = 0, not NaN.
+    if ZERO_ORIGIN:
+        m_init = 0.0
+        l_init = gl.exp2(sink_log2) if cfg.HAS_SINK else 0.0
+    else:
+        m_init = sink_log2 if cfg.HAS_SINK else -1.0e30
+        l_init = 1.0 if cfg.HAS_SINK else 0.0
+    m_run = gl.full([cfg.BLOCK_M], m_init, gl.float32, layout=row_layout)
+    l_i = gl.full([cfg.BLOCK_M, 16], l_init, gl.float32, layout=cfg.pv_layout)
+    acc = gl.zeros([cfg.BLOCK_M, cfg.HEAD_DIM], gl.float32, layout=cfg.pv_layout)
+    ones = gl.full([cfg.BLOCK_N, 16], 1.0, q.dtype, layout=cfg.v_layout)
+
+    async_copy.wait_group(2)
+    k = copies.read_k(cfg, 0)
+    zero = gl.zeros([cfg.BLOCK_M, cfg.BLOCK_N], dtype=gl.float32, layout=cfg.qk_layout)
+    scores = _mask_columns(cfg, cdna4.mfma(q, k, zero), last_col)
+    m_run, lo, hi = _softmax_first(cfg, scores, m_run, ZERO_ORIGIN)
+    if not ZERO_ORIGIN:
+        l_i = l_i * gl.exp2(m_init - m_run)[:, None]
+    copies.issue_k(cfg, 2, 0)
+    async_copy.wait_group(1)
+    k = copies.read_k(cfg, 1)
+    copies.issue_v(cfg, 1, 1)
+
+    # Iteration j scores tile j + 1, so each boundary moves one iteration back.
+    # The unmasked loop takes two tiles at a time, which fixes their LDS slots
+    # and saves the register copies of the loop back-edge.
+    last = count - 1
+    head_pairs = gl.maximum(head, 0) // 2
+    tail_pairs = gl.maximum((tail - 1) // 2, head_pairs)
+    state = (k, lo, hi, m_run, l_i, acc)
+    args = (cfg, copies, q, ones, last_col)
+    if cfg.WINDOW_LEFT >= 0:
+        for j in range(0, gl.minimum(2 * head_pairs, last)):
+            state = _pipelined_tile(*args, state, j, j % 2, True, ZERO_ORIGIN)
+    for pair in range(head_pairs, tail_pairs):
+        for slot in gl.static_range(2):
+            state = _pipelined_tile(
+                *args, state, 2 * pair + slot, slot, False, ZERO_ORIGIN
+            )
+    for j in range(2 * tail_pairs, last):
+        state = _pipelined_tile(*args, state, j, j % 2, True, ZERO_ORIGIN)
+    _, lo, hi, m_run, l_i, acc = state
+    p = _softmax_second(cfg, lo, hi, m_run, q.dtype, ZERO_ORIGIN)
+    async_copy.wait_group(0)
+    v = copies.read_v(cfg, last % 2)
+    acc = cdna4.mfma(p, v, acc)
+    l_i = cdna4.mfma(p, ones, l_i)
+    return gl.max(l_i, 1), acc
+
+
+@gluon.jit
+def _zero_origin_ok(l_row, acc):
+    """The rows whose zero-origin pass is accurate: no P overflowed, and the row
+    sum is at least 2**-60. A P that underflows (below 2**-126) is then below
+    2**-66 of its row sum."""
+    FLT_MAX: gl.constexpr = 3.4028234663852886e38
+    acc_max = max(gl.abs(acc), 1)
+    return (l_row >= 2.0**-60) & (l_row <= FLT_MAX) & (acc_max <= FLT_MAX)
+
+
+@gluon.jit
+def _store_rows(program, stored, l_row, acc):
+    # Normalize and store the rows of the block for which `stored` holds.
+    cfg = program.cfg
+    output = (acc * (1.0 / l_row)[:, None]).to(program.output_ptr.dtype.element_ty)
+    output = gl.convert_layout(output, cfg.store_layout)
+    row_layout: gl.constexpr = gl.SliceLayout(1, cfg.store_layout)
+    stored = gl.convert_layout(stored, row_layout)
+    rows = program.q_start + gl.arange(0, cfg.BLOCK_M, layout=row_layout)
+    row = ((program.seq_base + rows) * cfg.N_HEADS + program.q_head).to(gl.int32)
+    dims = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
+    cdna4.buffer_store(
+        output,
+        program.output_ptr,
+        row[:, None] * cfg.HEAD_DIM + dims[None, :],
+        mask=stored[:, None],
+    )
+
+
+@gluon.jit
+def process_m16_query_block(program: AttentionProgram, k_smem, v_smem):
+    cfg = program.cfg
+    dtype: gl.constexpr = program.q_ptr.dtype.element_ty
+    kv_end = gl.minimum(program.q_start + cfg.BLOCK_M, program.seq_len)
+    if cfg.WINDOW_LEFT >= 0:
+        first = program.q_start - cfg.WINDOW_LEFT
+        kv_start = gl.where(first > 0, first // cfg.BLOCK_N * cfg.BLOCK_N, 0)
+        # The window's lower edge for the last row; earlier tiles are cut.
+        edge = program.q_start + cfg.BLOCK_M - 1 - cfg.WINDOW_LEFT
+        head = gl.cdiv(gl.maximum(edge - kv_start, 0), cfg.BLOCK_N)
+    else:
+        kv_start = 0
+        head = 0
+    tail = (program.q_start - kv_start) // cfg.BLOCK_N
+    count = gl.cdiv(kv_end - kv_start, cfg.BLOCK_N)
+    copies = TileCopies.create(program, k_smem, v_smem, kv_start)
+    copies.start(cfg)
+
+    # The scale to base-2 scores moves into Q, out of the loop.
+    q = (program.load_q().to(gl.float32) * cfg.SM_SCALE).to(dtype)
+    if cfg.HAS_SINK:
+        sink_log2 = gl.load(program.sink_ptr + program.q_head).to(gl.float32) * _INV_LN2
+    else:
+        sink_log2 = 0.0
+    rows = program.q_start + gl.arange(
+        0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout)
+    )
+    args = (program, copies, q, rows - kv_start, head, tail, count, sink_log2)
+
+    live = rows < program.seq_len
+    if dtype == gl.bfloat16:
+        l_row, acc = _attend_keys(*args, True)
+        ok = _zero_origin_ok(l_row, acc)
+        _store_rows(program, live & ok, l_row, acc)
+        # Only the rows that failed take the second result, so the result of a
+        # row does not depend on the rows it shares the block with.
+        live &= ~ok
+        if gl.sum(live.to(gl.int32), axis=0) > 0:
+            copies.start(cfg)
+            l_row, acc = _attend_keys(*args, False)
+            _store_rows(program, live, l_row, acc)
+    else:
+        l_row, acc = _attend_keys(*args, False)
+        _store_rows(program, live, l_row, acc)
+
+
+# ===-----------------------------------------------------------------------===#
 # Entry Point
 # ===-----------------------------------------------------------------------===#
 
@@ -1212,11 +1742,89 @@ def gluon_mha_prefill_sliding_gfx950(
         scheduler = scheduler.advance()
 
 
-# Persistent grid size; AttentionConfig.NUM_BLOCKS mirrors it in the kernels.
+@gluon.jit(do_not_specialize=_PER_CALL_ARGS)
+def gluon_mha_prefill_m16_gfx950(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    cu_seqlens_ptr,
+    output_ptr,
+    sink_ptr,
+    Q_STRIDE_T: gl.constexpr,
+    Q_STRIDE_H: gl.constexpr,
+    K_STRIDE_T: gl.constexpr,
+    K_STRIDE_H: gl.constexpr,
+    V_STRIDE_T: gl.constexpr,
+    V_STRIDE_H: gl.constexpr,
+    N_HEADS: gl.constexpr,
+    N_KV_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    SM_SCALE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    batch_size,
+    batch_slots,
+    q_slots,
+    max_seqlen_q,
+    HAS_SINK: gl.constexpr,
+    WINDOW_LEFT: gl.constexpr,
+):
+    cfg = AttentionM16Config(
+        N_HEADS,
+        N_KV_HEADS,
+        HEAD_DIM,
+        SM_SCALE,
+        BLOCK_M,
+        BLOCK_N,
+        NUM_WARPS,
+        NUM_BLOCKS,
+        HAS_SINK,
+        WINDOW_LEFT,
+        k_ptr.dtype.element_ty,
+        InputStrides(Q_STRIDE_T, Q_STRIDE_H, 1),
+        InputStrides(K_STRIDE_T, K_STRIDE_H, 1),
+        InputStrides(V_STRIDE_T, V_STRIDE_H, 1),
+    )
+    k_smem = gl.allocate_shared_memory(
+        k_ptr.dtype.element_ty,
+        [_KV_SLOTS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.k_smem_layout,
+    )
+    v_smem = gl.allocate_shared_memory(
+        v_ptr.dtype.element_ty,
+        [_KV_SLOTS, cfg.BLOCK_N, cfg.HEAD_DIM],
+        cfg.v_smem_layout,
+    )
+    # A windowed block costs the same at any position, so it needs no order.
+    scheduler = ProgramScheduler.create(
+        cfg, batch_size, batch_slots, q_slots, max_seqlen_q, q_ptr, WINDOW_LEFT < 0
+    )
+    while scheduler.has_work():
+        program, active = scheduler.get_program(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            output_ptr,
+            sink_ptr,
+            q_ptr,  # No LSE output.
+            cu_seqlens_ptr,
+            gl.cast(0.0, gl.float32),
+        )
+        if active:
+            process_m16_query_block(program, k_smem, v_smem)
+        scheduler = scheduler.advance()
+
+
+# Persistent grid size of the 32x32 kernels; AttentionConfig.NUM_BLOCKS mirrors
+# it. An M16Tile carries its own.
 _NUM_BLOCKS = 512
 
 
-def _get_slot_split(batch_size: int, n_heads: int) -> tuple[int, int]:
+def _get_slot_split(
+    batch_size: int, n_heads: int, num_blocks: int = _NUM_BLOCKS
+) -> tuple[int, int]:
     """Static persistent schedule: how many requests run side by side
     (batch slots) and how many workgroups split each request's query blocks
     per head (q slots), so that batch_slots * n_heads * q_slots fits the grid.
@@ -1226,8 +1834,8 @@ def _get_slot_split(batch_size: int, n_heads: int) -> tuple[int, int]:
     serving. Computing it once per launch here keeps the integer divisions
     out of every workgroup.
     """
-    batch_slots = min(batch_size, _NUM_BLOCKS // n_heads)
-    return batch_slots, _NUM_BLOCKS // (batch_slots * n_heads)
+    batch_slots = min(batch_size, num_blocks // n_heads)
+    return batch_slots, num_blocks // (batch_slots * n_heads)
 
 
 class LaunchConfig(NamedTuple):
@@ -1292,6 +1900,94 @@ def get_config(
     )
 
 
+class M16Tile(NamedTuple):
+    block_m: int
+    num_warps: int
+    num_blocks: int
+
+
+# Query tiles of the 16x16 kernel, each with a grid that fills the GPU: two
+# four-wave workgroups per CU, or one with eight waves.
+_M16_SMALL_TILE = M16Tile(block_m=64, num_warps=4, num_blocks=512)
+_M16_MEDIUM_TILE = M16Tile(block_m=128, num_warps=4, num_blocks=512)
+_M16_LARGE_TILE = M16Tile(block_m=256, num_warps=8, num_blocks=256)
+_M16_TILES = (_M16_SMALL_TILE, _M16_MEDIUM_TILE, _M16_LARGE_TILE)
+
+
+def _select_m16_tile(
+    cu_seqlens_cpu: list[int], n_heads: int, max_seqlen: int, window_left: int
+) -> M16Tile:
+    """Pick the query tile for a batch. The result does not depend on it.
+
+    A large tile reads each key once for more rows, but leaves CUs idle when
+    the batch has too few query blocks for the grid. The bounds come from
+    sweeps over 64-32768 tokens, 1-128 requests and 8-64 heads.
+    """
+    rows = _M16_MEDIUM_TILE.block_m
+    query_blocks = n_heads * sum(
+        triton.cdiv(end - start, rows)
+        for start, end in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:])
+    )
+    sliding = window_left >= 0
+    grid = _M16_MEDIUM_TILE.num_blocks
+    if query_blocks <= (grid // 2 if sliding else grid):
+        return _M16_SMALL_TILE
+    # The large tile saves key reads, which matter once a block reads many keys.
+    max_keys = min(max_seqlen, window_left + 1) if sliding else max_seqlen
+    return _M16_LARGE_TILE if max_keys >= 4096 else _M16_MEDIUM_TILE
+
+
+def _m16_launch_args(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    output: torch.Tensor,
+    sinks: torch.Tensor | None,
+    config: LaunchConfig,
+    tile: M16Tile,
+) -> tuple[tuple, dict]:
+    batch_slots, q_slots = _get_slot_split(
+        config.batch_size, config.n_heads, tile.num_blocks
+    )
+    args = (
+        q,
+        k,
+        v,
+        cu_seqlens,
+        output,
+        sinks if sinks is not None else q,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        config.n_heads,
+        config.n_kv_heads,
+        config.head_dim,
+        config.sm_scale,
+        tile.block_m,
+        config.block_n,
+        tile.num_warps,
+        tile.num_blocks,
+        config.batch_size,
+        batch_slots,
+        q_slots,
+        config.max_seqlen,
+        sinks is not None,
+        config.window_left,
+    )
+    options = dict(
+        num_warps=tile.num_warps,
+        waves_per_eu=2,
+        # Keep the accumulators and the MFMA operands in one register class.
+        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+        **extern_compile_options(),
+    )
+    return args, options
+
+
 def launch_gluon_mha_prefill_gfx950(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1307,6 +2003,9 @@ def launch_gluon_mha_prefill_gfx950(
     skip_softmax_threshold: float = 0.0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Causal MHA prefill for gfx950, optionally with skip-softmax sparsity.
+
+    BF16 and FP16 run on 16x16 MFMAs. FP8, skip-softmax and LSE output run on
+    32x32 ones.
 
     Args:
         skip_softmax_threshold: a K/V block is skipped only when every row
@@ -1352,6 +2051,16 @@ def launch_gluon_mha_prefill_gfx950(
         if return_lse
         else None
     )
+    # The 16x16 kernel sums a row's probabilities as stored in BF16 or FP16. The
+    # output divides them by the same sum, but an LSE would be off by up to 7e-3.
+    if not (is_fp8 or enable_skip_softmax or return_lse):
+        tile = _select_m16_tile(cu_seqlens_cpu, n_heads, max_seqlen, window_left)
+        args, options = _m16_launch_args(
+            q, k, v, cu_seqlens, output, sinks, config, tile
+        )
+        gluon_mha_prefill_m16_gfx950[(tile.num_blocks,)](*args, **options)
+        return output
+
     has_sink = sinks is not None
     has_lse = return_lse
     sink_arg = sinks if sinks is not None else q
@@ -1422,3 +2131,45 @@ def launch_gluon_mha_prefill_gfx950(
     if return_lse:
         return output, lse
     return output
+
+
+def warmup_gluon_mha_prefill_gfx950(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: list[int],
+    max_seqlen: int,
+    window_left: int = -1,
+    logit_cap: float = 0.0,
+    sinks: torch.Tensor | None = None,
+    return_lse: bool = False,
+    softmax_scale: float | None = None,
+    skip_softmax_threshold: float = 0.0,
+) -> None:
+    """Compile every query tile the prefill launcher can pick, without running.
+
+    Takes the launcher's arguments. The 16x16 kernel's tile follows the batch
+    and each tile is a separate binary, so a server compiles them all at
+    startup. The 32x32 kernels have one binary per model config, which the
+    warmup's own launch compiles.
+    """
+    is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    if is_fp8 or skip_softmax_threshold > 0.0 or return_lse:
+        return
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    config = get_config(
+        q=q,
+        k=k,
+        cu_seqlens_q=cu_seqlens,
+        max_seqlen=max_seqlen,
+        window_left=window_left,
+        softmax_scale=softmax_scale,
+        skip_softmax_threshold=0.0,
+    )
+    output = torch.empty_like(q)
+    for tile in _M16_TILES:
+        args, options = _m16_launch_args(
+            q, k, v, cu_seqlens, output, sinks, config, tile
+        )
+        compile_ahead(gluon_mha_prefill_m16_gfx950, *args, **options)
